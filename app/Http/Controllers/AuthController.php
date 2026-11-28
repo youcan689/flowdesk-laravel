@@ -26,7 +26,10 @@ class AuthController extends Controller
         $user = DB::transaction(function () use ($data) {
             $org = Organization::create(['name' => $data['company'], 'slug' => Str::slug($data['company']).'-'.Str::lower(Str::random(5))]);
 
-            return $org->users()->create(['name' => $data['name'], 'email' => $data['email'], 'password' => $data['password']]);
+            $user = $org->users()->create(['name' => $data['name'], 'email' => $data['email'], 'password' => $data['password']]);
+            $user->organizations()->attach($org->id, ['role' => 'owner']);
+
+            return $user;
         });
         Auth::login($user);
         $request->session()->regenerate();

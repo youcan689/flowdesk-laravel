@@ -1,101 +1,105 @@
-# Flowdesk 面試解說：多租戶 SaaS 客服工單平台
+# Flowdesk 面試解說：Laravel SaaS 客服平台
 
-## 30 秒專案介紹
+## 30 秒介紹
 
-「我用 Laravel 12 做了一個給科技團隊使用的客服工單平台。使用者註冊時會建立自己的工作區；工單、回覆和儀表板都依工作區隔離。主要功能有工單建立、搜尋、狀態和優先級、回覆紀錄，以及以 Sanctum 保護的版本化 REST API。我把跨租戶資料隔離落實在工單的讀寫查詢，並用資料庫索引與唯一約束保護資料完整性。」
+「我用 Laravel 12 做了一個給科技新創與 SaaS 團隊使用的客服工單平台。它包含 owner、agent、customer 角色、工單建立與對話、狀態追蹤、站內和郵件通知、Sanctum REST API，以及 Docker Compose 部署起點。工單資料依登入者的工作區隔離，customer 也只能看到自己建立的工單。我另外寫 Feature Tests 驗證註冊、權限、工單通知、跨租戶隔離和邀請流程，並讓 GitHub Actions 每次 push/PR 執行測試。」
 
-## 使用情境與價值
+## 產品情境與接案價值
 
-客戶用表單提交問題，支援人員依優先級和狀態追蹤，透過回覆紀錄保持上下文。科技公司通常需要把客戶問題接進產品和支援流程；把這套系統做成 SaaS，也能作為小型團隊的接案起點。專案主題符合近期台灣 Laravel/PHP 職缺常提及的 Laravel、資料庫、API、測試與部署能力。這是依職缺描述歸納的作品集方向，不代表作品集能保證錄取。
+小型 SaaS 公司需要把客戶回報集中到可追蹤的工作流程。Flowdesk 可做為客服表單、狀態看板和團隊回覆紀錄的 MVP 起點。接案前要和客戶確認要處理的是內部客服、外部客戶入口或串接現有 CRM；要談清楚功能範圍、驗收條件、資料匯出/保存、維護費與部署責任。這個作品集展示技術能力，不代表已是可直接交付所有客戶的 SaaS 產品。
 
 ## 技術選擇
 
-- **Laravel 12 / PHP 8.2+：** 使用成熟 MVC 框架，能展示路由、中介層、驗證、Eloquent 關聯和測試。
-- **Blade：** 保持 demo 部署簡單，能專注呈現後端流程；未來可替換 Vue/React 前端而沿用 API。
-- **SQLite 預設、MySQL 可用：** 讓面試官 clone 後快速執行；正式多使用者部署應改用 MySQL 或 PostgreSQL。
-- **Sanctum：** 提供適合 first-party app 與個人存取 token 的輕量 API 認證。
+- **Laravel 12 / PHP 8.2+：** MVC、驗證、Eloquent、migration、排程與 queue 都能在同一技術堆疊展示。
+- **Blade：** 讓 demo 少依賴前端建置；API 可供日後 Vue/React 前端使用。
+- **SQLite / MySQL：** SQLite 方便本機測試，Docker Compose 提供 MySQL 8.4。
+- **Sanctum：** 使用 Laravel 個人存取 token 保護 JSON API。
+- **Queue notification：** 將寄信工作放入背景佇列，避免使用者請求同步等待郵件服務。
 
 ## 資料模型
 
 ```text
-Organization 1 ─── * User
+Organization * ─── * User (organization_memberships: role)
+Organization 1 ─── * OrganizationInvitation
 Organization 1 ─── * Ticket
 User (requester) 1 ─── * Ticket
 Ticket 1 ─── * TicketComment
-User 1 ─── * TicketComment
 ```
 
-`users.organization_id` 表示使用者所在工作區；`tickets.organization_id` 是工單租戶邊界；`ticket_comments` 記錄回覆及作者。工單編號對每個組織唯一，因此資料庫有 `(organization_id, number)` 複合唯一索引。工單表包含組織/狀態/建立時間的複合索引和優先級索引，支援列表篩選與 dashboard 統計。
+`organization_memberships` 用唯一的 `(organization_id, user_id)` 約束避免重複加入，並保存 owner/agent/customer 角色。`users.organization_id` 是帳號目前使用的工作區；雖然 membership 可以容納多工作區，目前 UI/授權只支援一個 active workspace，還沒有工作區切換。工單編號透過 `(organization_id, number)` 複合 unique key 確保工作區內唯一。邀請只保存 token 的 SHA-256 雜湊，原始 token 只放在通知連結。
 
-## 一次建立工單的流程
+## 建立工單的請求流程
 
-1. `POST /tickets` 進入登入保護的 web route。
-2. Controller 驗證 subject、description、priority、category 的型別及允許值。
-3. 組織從已驗證的 `request->user()` 取得，不接受 request body 指定組織。
-4. Eloquent 關聯在該組織下建立工單，requester 由登入者設定，狀態預設為 `open`。
-5. 回傳工單詳情頁；之後回覆也會先確認工單屬於登入者的組織。
+1. 登入者透過 `POST /tickets` 或 `POST /api/v1/tickets` 提交主旨、描述、優先級與類別。
+2. Controller 用 Laravel Validator 驗證欄位；租戶 ID 與 requester ID 都從已驗證使用者取得，不信任前端傳入的組織或申請人。
+3. Eloquent `organization->tickets()` 建立資料，狀態初始為 `open`。
+4. 系統通知同工作區 owner/agent；通知使用 `ShouldQueue`，資料庫 notification 出現在通知中心，mail 由 queue worker 寄送。
+5. 後續回覆與狀態更新再次檢查使用者角色與工單範圍。
 
-## 多租戶隔離如何運作？
+## 多租戶隔離與角色權限
 
-每個控制器先套用 `where('organization_id', $request->user()->organization_id)`，然後才依 ID 查工單。猜到另一位客戶的數字 ID 也會得到 404。建立資料時租戶 ID 來自登入 session/token 的使用者，不信任前端提交的 tenant ID。這是資料存取規則；更大型專案可以抽成全域 scope、repository 或 policy，並對所有新 query path 加跨租戶測試。資料表也有外鍵與複合唯一約束，減少無效關聯及重複工單編號。
+`Ticket::visibleTo($user)` 先限定 `organization_id`。若 active role 是 customer，額外限定 `requester_id`。控制器在執行查詢前也會檢查 membership；跨租戶工單找不到，因此回 404，避免洩漏該 ID 是否存在。Owner 管理成員與邀請；owner/agent 管理工單狀態和指派；customer 只能建立工單、看自己的工單和回覆。指派對象會再驗證必須是同工作區 owner/agent。
 
-**面試追問：**「只在 controller 寫 where 會不會漏？」會有漏寫風險。MVP 透過集中在 controller 的 scoped query 和隔離測試降低風險；生產版會將 tenant scope 抽成可重用的 query scope/service，新增安全測試並在 code review 檢查所有讀寫入口。不能只靠複雜 ID 或前端隱藏按鈕來保護資料。
+查詢 scope 與授權是兩道不同的防線：角色決定使用者可做什麼，tenant scope 決定資料的工作區範圍。成熟系統可把角色決策移到 Laravel Policy，並在每條新 API/Web 路徑加入跨租戶測試。
 
-## API 與驗證
+## 邀請安全
 
-API 掛在 `/api/v1`，以 Laravel Sanctum `auth:sanctum` 保護。`GET /me` 回傳目前使用者和工作區；工單列表支援分頁、狀態篩選；建立工單會回傳 201；單筆讀取同樣套用租戶條件。版本路徑預留日後非破壞性擴充空間。API request 會執行 Laravel Validator，因此錯誤資料會回 422。
+Owner 可發送 agent/customer 邀請。Token 使用安全亂數產生，資料庫保存 SHA-256 雜湊；原始 token 只出現在被邀請者的郵件。邀請七天過期且被接受後寫入 `accepted_at`，同一 token 無法再次使用。現階段已有帳號加入不同工作區被拒絕，因為尚未實作工作區切換。正式產品還應加上邀請/成員變更 audit log、撤銷邀請功能與更完整的通知退信處理。
 
-## 資安與可靠性
+## API
 
-- 密碼由 Laravel `hashed` cast 雜湊；登入後 session ID 重新生成，登出則清除 session 並輪替 CSRF token。
-- 所有表單使用 CSRF token，所有輸入使用 Laravel validation。
-- Blade 預設 escape 輸出，避免把使用者文字直接當 HTML 呈現。
-- 工單查詢和建立都從登入身分推導組織，避免 IDOR / 跨租戶存取。
-- 註冊時在 DB transaction 內建立組織與第一位使用者，避免只建立其中一筆。
-- migration 以 foreign key、cascade 行為和複合 unique key 保護關聯完整性。
+API 路徑位於 `/api/v1` 並使用 `auth:sanctum`。有目前使用者資訊、分頁/篩選工單、工單讀取與建立、客服更新狀態/指派、新增回覆。驗證錯誤回 422，無登入回 401，越權通常回 403，跨租戶資料回 404。版本前綴讓未來新增版本時可保留舊客戶端相容。
 
-## 測試策略與目前邊界
+## 測試與 CI
 
-Laravel PHPUnit 執行環境隨框架附上；這版尚未新增客服業務的 Feature Tests。上線前應先補三條核心路徑：同租戶建立與回覆、跨租戶讀取回 404、註冊同時建立新工作區；再延伸 API token 驗證、422 驗證錯誤、狀態轉換、分頁與 SQL 查詢數量測試。執行 `php artisan test` 可跑目前 Laravel 範本附的測試。
+`tests/Feature/SupportWorkflowTest.php` 的 11 個測試涵蓋：
 
-## 可能的延伸設計
+- 註冊會在同一工作區建立 owner membership。
+- Customer 列表只看自己的工單，不能編輯別人的工單。
+- 跨工作區詳情回 404。
+- Customer 建立工單或回覆會通知客服；客服回覆或改狀態會通知 requester。
+- 不可把工單指派給其他工作區的 agent。
+- Owner 邀請成功；token 只存 hash，接受後成員加入且 token 失效；過期邀請拒絕。
+- Sanctum API 要求認證、隔離資料、驗證錯誤回 422、成功建立回 201。
 
-- 新增 organization memberships / invitations 和 owner、agent、customer 角色，取代 MVP 的一個工作區一使用者假設。
-- 新增 SLA 時限、標籤、指派、附件、通知、稽核事件和報表。
-- 將郵件通知與 webhook 放進 queue，以 retry/backoff 及 idempotency 避免重複處理。
-- 量測列表查詢並加 eager loading；大量工單時用 cursor pagination、全文索引及背景彙總。
-- 加 Docker Compose、GitHub Actions、部署 health check、日誌與錯誤追蹤。
+執行 `php artisan test --compact`。GitHub Actions 在 push / pull request 執行 Composer 驗證、PHP 語法和路由檢查，再跑 PHPUnit。測試會用 Notification Fake 驗證通知派送，不會真的寄信。
 
-## 誠實說明 MVP 邊界
+## 背景通知、備份與 Docker
 
-這個版本的註冊先為每個新帳號建一個工作區，尚未支援邀請其他員工加入同一公司、細部角色/權限、附件、郵件通知或正式部署。面試時可把這些說成 roadmap，並說明會先補 membership/authorization，再開放團隊使用。不要把尚未完成的功能說成已上線。
+Mail 和 database notification 實作 `ShouldQueue`。正式寄信要設定郵件 provider 和 `QUEUE_CONNECTION=database`，並常駐執行 `php artisan queue:work`。開發時 mail log 只記錄信件內容，不會實際送達。
 
-## 面試練習題
+`app:backup-database` 支援檔案型 SQLite snapshot 和 MySQL `mysqldump --single-transaction`，gzip 後存放在 `storage/app/private/backups` 並保留最近 14 份；Laravel Scheduler 每日 02:15 執行。Docker Compose 提供 Apache/PHP、MySQL、worker 和 scheduler。此備份仍在同一 storage volume，正式環境需加異地/物件儲存並定期演練還原。對外部署也要設定 HTTPS、密鑰管理、錯誤監控、mail provider 和資料保留規則。
 
-**Q：你負責了什麼？**
+## 面試追問
 
-A：我完成需求拆解、Laravel 專案骨架、資料表關聯、登入註冊、工單流程、租戶隔離、API route、UI 和 README。這是作品集的個人實作；業務 Feature Tests 和部署列在下一階段，我會清楚區分已完成與 roadmap。
+**為什麼跨租戶回 404，而不是 403？**
 
-**Q：為什麼 404 而非 403？**
+對查詢範圍外的工單直接當成不存在，降低外部使用者用 ID 探測其他客戶資料的可能性。內部日誌仍可記錄有用診斷資訊。
 
-A：對跨租戶或不存在的工單都回 404，避免回應洩漏該 ID 是否屬於其他客戶。這是 API 的資訊揭露取捨，內部記錄可保留更多診斷上下文。
+**只靠 Controller scope 會不會有漏網路徑？**
 
-**Q：如何處理併發產生重複工單編號？**
+有風險，因此目前集中在 `Ticket::visibleTo()`，同時 API 和 Web 查詢都使用它，並用 Feature Tests 驗證。後續會把權限策略抽至 Policy，並要求每個新增入口加授權和租戶測試。
 
-A：編號由隨機字串產生並加上 `(organization_id, number)` unique constraint。資料庫是最後防線；若需要可讀遞增編號，會以組織 sequence row 在 transaction 內鎖定遞增，並對 unique conflict 做有限次 retry。
+**為什麼通知放 queue？**
 
-**Q：為何不直接做微服務？**
+郵件服務速度和可用性不應拖慢工單請求。Queue worker 背景處理寄送，資料庫通知仍可在站內呈現。正式維運要看 queue backlog/failed jobs 並設定 retry 和告警。
 
-A：目前產品邊界小，Laravel 單體較容易本機啟動、交易一致且成本低。等通知、搜尋或 webhook 有獨立擴縮及部署需求，再透過 queue/event 拆分會更合適。
+**如何避免邀請連結被猜到或重複使用？**
 
-**Q：如果要讓一家公司多位員工共用？**
+使用安全亂數 token，資料庫只存 SHA-256 雜湊；收到 token 時雜湊後查詢。並檢查 7 天期限與 `accepted_at`，接受後立即標記失效。
 
-A：新增 organization_memberships 中介表，包含 organization_id、user_id、role，改由 membership 確認使用者是否有權進入工作區；授權集中至 Policy，並保留每個查詢的 organization scope。邀請透過有期限、一次性 token 並記錄 audit event。
+**系統目前能不能多工作區？**
 
-## 作品集展示前檢查
+Membership 資料表支援 user 和 organization 多對多，但 `users.organization_id` 仍表示目前工作區，現行 UI 不提供切換，而且邀請已有帳號加入不同工作區會被拒絕。若要正式支援，下一步要加入可授權的 workspace switch、session context、每條 query 的 tenant scope 測試。
 
-1. 依 README 安裝並執行遷移、seed。
-2. 用 demo 帳號建立工單、改狀態、回覆、搜尋。
-3. 註冊第二個帳號，確認看不到 demo 工作區工單。
-4. 為上列關鍵路徑新增 Feature Test 後執行 `php artisan test`。
-5. README 加入自己部署的公開 demo URL 與截圖後再分享。
+**這能不能直接給客戶上線？**
+
+它是接案 MVP 基底，適合先確認需求、部署 demo、共同定義驗收和補客戶特有串接。正式承接前要依個資/資安要求補 TLS、異地備份、還原演練、監控、寄信服務、權限稽核及維護合約。
+
+## Demo 展示順序
+
+1. Demo owner 建立工單並展示搜尋、狀態與指派。
+2. 邀請客戶帳號，客戶建立及回覆自己的工單。
+3. 客服回覆並改狀態，展示站內通知與資料庫記錄。
+4. 用 API token 呼叫 `/api/v1/tickets`，再展示 unauthenticated / 跨租戶的測試。
+5. 跑 `php artisan test --compact`，最後說明 Docker 與備份排程的部署需求和限制。

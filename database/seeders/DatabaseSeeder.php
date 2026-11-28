@@ -20,6 +20,7 @@ class DatabaseSeeder extends Seeder
     {
         $org = Organization::firstOrCreate(['slug' => 'northstar-demo'], ['name' => 'Northstar Tech']);
         $user = User::firstOrCreate(['email' => 'demo@flowdesk.test'], ['organization_id' => $org->id, 'name' => 'Jamie Chen', 'password' => Hash::make('password')]);
+        $user->organizations()->syncWithoutDetaching([$org->id => ['role' => 'owner']]);
         foreach ([
             ['登入驗證信未收到', '建立新帳號後沒有收到驗證信，請協助確認寄送狀況。', 'high', 'account', 'open'],
             ['API 回傳 429 錯誤', '同步客戶資料時偶爾收到 rate limit，想了解目前的呼叫限制。', 'normal', 'technical', 'in_progress'],
