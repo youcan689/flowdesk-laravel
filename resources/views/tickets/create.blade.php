@@ -1,0 +1,1 @@
+@extends('layouts.app') @section('title','建立工單') @section('crumb','建立工單') @section('content')<div class="pagehead"><div><h1>建立工單</h1><div class="muted">記錄問題並交由團隊追蹤</div></div></div><form class="form" method="post" action="{{ route('tickets.store') }}">@include('tickets._form',['button'=>'建立工單'])</form>@endsection

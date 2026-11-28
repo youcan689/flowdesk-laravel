@@ -1,0 +1,1 @@
+@extends('layouts.app') @section('title','編輯工單') @section('crumb','編輯工單') @section('content')<div class="pagehead"><div><h1>編輯工單</h1><div class="muted">{{ $ticket->number }}</div></div></div><form class="form" method="post" action="{{ route('tickets.update',$ticket) }}">@method('PUT')@include('tickets._form',['button'=>'儲存變更'])</form>@endsection
